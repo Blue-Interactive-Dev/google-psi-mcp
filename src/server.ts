@@ -3,6 +3,8 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import express, { Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import crypto from "crypto";
+// @ts-ignore -- plain JS module, bundled by esbuild
+import { createGatewayAuth, AuthError } from "./blue-mcp-auth.js";
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -243,9 +245,50 @@ async function runPSI(url: string, strategy: string): Promise<PSIResult> {
 }
 
 // ---------------------------------------------------------------------------
+// Blue MCP Gateway (Microsoft sign-in, per-tool permissions)
+// On only when GATEWAY_URL is set (MCP_PUBLIC_URL then required). With it on, the old
+// MCP_AUTH_TOKEN does nothing (rollback: unset GATEWAY_URL, or LEGACY_TOKEN_WITH_GATEWAY=true).
+// Every tool here only reads, so every tool is "read".
+// ---------------------------------------------------------------------------
+const gateway = createGatewayAuth({
+  slug: process.env.GATEWAY_SLUG || "blue-psi",
+  resourceName: process.env.GATEWAY_RESOURCE_NAME || "Blue Google Page Speed Insights",
+  toolLevels: { "*": "read" },
+  defaultLevel: "read",
+  legacyToken: MCP_AUTH_TOKEN || "",
+});
+
+interface Access {
+  can(tool: string): boolean;
+  filterTools<T extends { name: string }>(tools: T[]): T[];
+  deniedMessage(tool: string): string;
+}
+
+const DENY_ALL: Access = { can: () => false, filterTools: () => [], deniedMessage: () => "Not signed in." };
+
+/** Hides tools the caller may not use from tools/list and refuses them in tools/call. */
+function guardTools(server: McpServer, access: Access): void {
+  const handlers = (server.server as any)._requestHandlers as Map<string, (req: any, extra: any) => Promise<any>> | undefined;
+  const list = handlers?.get("tools/list");
+  const call = handlers?.get("tools/call");
+  if (!handlers || !list || !call) throw new Error("guardTools: MCP SDK tool handlers not found");
+  handlers.set("tools/list", async (req, extra) => {
+    const result = await list(req, extra);
+    return { ...result, tools: access.filterTools(result.tools ?? []) };
+  });
+  handlers.set("tools/call", async (req, extra) => {
+    const name = String(req?.params?.name ?? "");
+    if (!access.can(name)) {
+      return { content: [{ type: "text", text: access.deniedMessage(name) }], isError: true };
+    }
+    return call(req, extra);
+  });
+}
+
+// ---------------------------------------------------------------------------
 // MCP server factory
 // ---------------------------------------------------------------------------
-function createServer(): McpServer {
+function createServer(access?: Access): McpServer {
   const server = new McpServer({
     name: "google-psi-mcp",
     version: "1.0.0",
@@ -284,6 +327,7 @@ function createServer(): McpServer {
     }
   );
 
+  if (access) guardTools(server, access);
   return server;
 }
 
@@ -293,6 +337,22 @@ function createServer(): McpServer {
 async function main() {
   const app = express();
   app.use(express.json());
+
+  // Gateway on: discovery metadata, and 404 for other OAuth probes.
+  if (gateway.enabled) {
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (gateway.isMetadataPath(req.path)) {
+        res.setHeader("Access-Control-Allow-Origin", "*");
+        res.json(gateway.protectedResourceMetadata());
+        return;
+      }
+      if (req.path.startsWith("/.well-known/") || req.path === "/register") {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      next();
+    });
+  }
 
   // --- Public endpoints (no auth) — Railway healthcheck needs these -------
   app.get("/health", (_req: Request, res: Response) => {
@@ -370,9 +430,34 @@ async function main() {
     next();
   };
 
+  // --- Gateway sign-in for /mcp (replaces the token check when GATEWAY_URL is set) ---
+  const gatewayAuthMiddleware = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    console.log(`Incoming request: ${req.method} ${req.path}`);
+    if (req.method === "OPTIONS") return next();
+    try {
+      const query = new URLSearchParams();
+      for (const [k, v] of Object.entries(req.query)) if (typeof v === "string") query.set(k, v);
+      const ctx = await gateway.authenticate(req.headers, query);
+      res.locals.access = ctx;
+      console.log(`Auth OK via ${ctx.via}${ctx.email ? ` (${ctx.email})` : ""}`);
+    } catch (e) {
+      if (e instanceof AuthError) {
+        const err = e as any;
+        console.warn(`Auth refused ${err.status}: ${err.description}`);
+        for (const [k, v] of Object.entries(err.headers)) res.setHeader(k, String(v));
+        res.status(err.status).json(err.body());
+        return;
+      }
+      return next(e);
+    }
+    normalizeAcceptHeader(req);
+    next();
+  };
+  const authMiddleware = gateway.enabled ? gatewayAuthMiddleware : mcpAuthMiddleware;
+
   // --- MCP handler (behind auth) ------------------------------------------
   const mcpHandler = async (req: Request, res: Response) => {
-    const server = createServer();
+    const server = createServer(gateway.enabled ? (res.locals.access ?? DENY_ALL) : undefined);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });
@@ -389,8 +474,8 @@ async function main() {
   };
 
   // Handle both /mcp and /mcp/ — Claude's connector sends the trailing slash
-  app.all("/mcp", mcpAuthMiddleware, mcpHandler);
-  app.all("/mcp/", mcpAuthMiddleware, mcpHandler);
+  app.all("/mcp", authMiddleware, mcpHandler);
+  app.all("/mcp/", authMiddleware, mcpHandler);
 
   app.listen(PORT, () => {
     console.log(`google-psi-mcp listening on port ${PORT}`);

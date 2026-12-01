@@ -6,7 +6,8 @@
   "scripts": {
     "build": "rm -rf dist && esbuild src/server.ts --bundle --platform=node --target=node20 --outfile=dist/server.js",
     "start": "node dist/server.js",
-    "dev": "npx tsx src/server.ts"
+    "dev": "npx tsx src/server.ts",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
