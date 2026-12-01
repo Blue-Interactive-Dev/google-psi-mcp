@@ -60,11 +60,11 @@ before(async () => {
 });
 after(() => { on?.kill(); off?.kill(); gw?.close(); });
 
-async function rpc(method, params, { bearer, query = "", base = RES } = {}) {
+async function rpc(method, params, { bearer, query = "", base = RES, headers = {} } = {}) {
   const r = await fetch(`${base}${query}`, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
-      ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) },
+      ...(bearer ? { authorization: `Bearer ${bearer}` } : {}), ...headers },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   });
   const text = await r.text();
@@ -124,4 +124,16 @@ test("gateway off: the old token gate is unchanged", async () => {
   assert.equal(ok.data.result.tools.length, 2);
   assert.equal((await rpc("tools/list", {}, { base, bearer: LEGACY })).status, 200);
   assert.equal((await fetch(`http://localhost:${OFF_PORT}/.well-known/oauth-protected-resource`)).status, 404);
+});
+
+test("current and newer Claude protocol versions are accepted, gateway on and off", async () => {
+  const t = token([{ tools: "*", level: "read" }]);
+  for (const v of ["2025-11-25", "2025-06-18", "2099-01-01"]) {
+    const headers = { "mcp-protocol-version": v };
+    const r = await rpc("tools/list", {}, { bearer: t, headers });
+    assert.equal(r.status, 200, `gateway on, ${v}`);
+    assert.ok(r.data.result.tools.length > 0);
+    const base = `http://localhost:${OFF_PORT}/mcp`;
+    assert.equal((await rpc("tools/list", {}, { base, query: `?token=${LEGACY}`, headers })).status, 200, `gateway off, ${v}`);
+  }
 });

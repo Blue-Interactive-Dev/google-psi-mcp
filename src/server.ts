@@ -5,6 +5,20 @@ import { z } from "zod";
 import crypto from "crypto";
 // @ts-ignore -- plain JS module, bundled by esbuild
 import { createGatewayAuth, AuthError } from "./blue-mcp-auth.js";
+import { SUPPORTED_PROTOCOL_VERSIONS } from "@modelcontextprotocol/sdk/types.js";
+
+/** Drop an MCP-Protocol-Version this SDK doesn't know (newer clients), so the SDK uses its default instead of a 400.
+ *  The SDK transport reads rawHeaders, so strip it there too. */
+function dropUnsupportedProtocolVersion(req: Request): void {
+  const pv = req.headers["mcp-protocol-version"];
+  if (!pv || SUPPORTED_PROTOCOL_VERSIONS.includes(String(pv))) return;
+  delete req.headers["mcp-protocol-version"];
+  const raw: string[] = [];
+  for (let i = 0; i < req.rawHeaders.length; i += 2) {
+    if (req.rawHeaders[i].toLowerCase() !== "mcp-protocol-version") raw.push(req.rawHeaders[i], req.rawHeaders[i + 1]);
+  }
+  req.rawHeaders = raw;
+}
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -426,6 +440,7 @@ async function main() {
     if (normalizeAcceptHeader(req)) {
       console.log("Rewrote Accept header to satisfy MCP streamable-HTTP spec");
     }
+    dropUnsupportedProtocolVersion(req);
 
     next();
   };
@@ -451,6 +466,7 @@ async function main() {
       return next(e);
     }
     normalizeAcceptHeader(req);
+    dropUnsupportedProtocolVersion(req);
     next();
   };
   const authMiddleware = gateway.enabled ? gatewayAuthMiddleware : mcpAuthMiddleware;
